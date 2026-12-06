@@ -24,7 +24,7 @@ uv pip install \
         pymemcache
 EOF
 
-FROM ghcr.io/vexxhost/python-base:2024.2@sha256:ccb1b38e495d1a2502e5690695764cf2898dd6cbae01205e95a1e24f6b9b12c5
+FROM ghcr.io/vexxhost/python-base:2024.2@sha256:d428e70f2bef9f33bf787264464ce71e8ba3b24e8cc876f2cc4ab358c12dafa8
 RUN \
     groupadd -g 42424 horizon && \
     useradd -u 42424 -g 42424 -M -d /var/lib/horizon -s /usr/sbin/nologin -c "Horizon User" horizon && \
