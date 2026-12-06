@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 VEXXHOST, Inc.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:2023.1@sha256:2b0ec516e0654990b3f99242b9a7161932a566e2ea175a7102fb8c6e993d920e AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:2023.1@sha256:9e1c75338d885723ae6499f97913873aebe50cb1592ddcc02ab03907e1dbbcee AS build
 COPY <<EOF uv.toml
 build-constraint-dependencies = ["setuptools<80"]
 EOF
@@ -28,7 +28,7 @@ uv pip install \
         setuptools
 EOF
 
-FROM ghcr.io/vexxhost/python-base:2023.1@sha256:611445e4853f4edda25d89ea729c80d358cf67c4250484244f040c247464e5f0
+FROM ghcr.io/vexxhost/python-base:2023.1@sha256:bedd0ae31d8292fc9f6387dc86121cf76cce5531025f86a843ef77c467e40833
 RUN \
     groupadd -g 42424 horizon && \
     useradd -u 42424 -g 42424 -M -d /var/lib/horizon -s /usr/sbin/nologin -c "Horizon User" horizon && \
