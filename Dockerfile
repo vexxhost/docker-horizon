@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 VEXXHOST, Inc.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:2025.1@sha256:b07ab80cc43bf9ba84c9c5ce3a4f826f63b5231ee1f6e00e2f1c71aef154dd8f AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:2025.1@sha256:9c11d22f2d2c2baa4eab25ade8d288b6ffb9b84f3916c2102d3b412fc76daa08 AS build
 RUN \
   --mount=type=bind,from=horizon,source=/,target=/src/horizon,readwrite \
   --mount=type=bind,from=designate-dashboard,source=/,target=/src/designate-dashboard,readwrite \
@@ -26,7 +26,7 @@ uv pip install \
         pymemcache
 EOF
 
-FROM ghcr.io/vexxhost/python-base:2025.1@sha256:1f961ef601c20aff8644b1eb8c433486d9d345c1f081d311471197baf363c7ea
+FROM ghcr.io/vexxhost/python-base:2025.1@sha256:799068086aeff3a254aef82f5eca6055cda1e384fc50e8e3f2b4f8f2e83d15c8
 RUN \
     groupadd -g 42424 horizon && \
     useradd -u 42424 -g 42424 -M -d /var/lib/horizon -s /usr/sbin/nologin -c "Horizon User" horizon && \
