@@ -1,0 +1,568 @@
+From 73326224b9e32c7a0ccdae70805f1c0a6649eba2 Mon Sep 17 00:00:00 2001
+From: iman bakhtiari <i.bakhtiari.it@gmail.com>
+Date: Wed, 24 Dec 2025 21:23:11 +0330
+Subject: [PATCH 1/4] UPSTREAM: <carry>: Add UI support to edit security group
+ rules
+
+* add an Edit Rule row action and modal
+* reuse the rule form to update values by recreating the rule
+* document the feature in the release notes
+
+Change-Id: I48a3010251d09f0a80aa5f7f9358f81cb5524ecf
+Signed-off-by: iman bakhtiari <i.bakhtiari.it@gmail.com>
+(cherry picked from commit f0d00723f0bbb5d977dbda00eac8276cb9b9e71b)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+
+# Conflicts:
+#	openstack_dashboard/test/selenium/integration/test_security_groups.py
+
+Conflicts:
+	openstack_dashboard/test/selenium/integration/test_security_groups.py
+---
+ openstack_dashboard/api/neutron.py            |   1 +
+ .../project/security_groups/forms.py          | 109 +++++++++++++-
+ .../project/security_groups/tables.py         |  23 ++-
+ .../security_groups/_update_rule.html         |  10 ++
+ .../security_groups/update_rule.html          |   5 +
+ .../project/security_groups/tests.py          | 120 +++++++++++++++
+ .../project/security_groups/urls.py           |   4 +
+ .../project/security_groups/views.py          | 140 ++++++++++++++++++
+ ...-security-group-rule-8c2b3d3c1fb9d8ed.yaml |   6 +
+ 9 files changed, 416 insertions(+), 2 deletions(-)
+ create mode 100644 openstack_dashboard/dashboards/project/security_groups/templates/security_groups/_update_rule.html
+ create mode 100644 openstack_dashboard/dashboards/project/security_groups/templates/security_groups/update_rule.html
+ create mode 100644 releasenotes/notes/edit-security-group-rule-8c2b3d3c1fb9d8ed.yaml
+
+diff --git a/openstack_dashboard/api/neutron.py b/openstack_dashboard/api/neutron.py
+index f728bc50e..fe922f2a6 100644
+--- a/openstack_dashboard/api/neutron.py
++++ b/openstack_dashboard/api/neutron.py
+@@ -316,6 +316,7 @@ class SecurityGroupRule(NeutronAPIDictWrapper):
+         rule['ip_range'] = {'cidr': cidr} if cidr else {}
+         group = self._get_secgroup_name(sgr['remote_group_id'], sg_dict)
+         rule['group'] = {'name': group} if group else {}
++        rule['remote_group_id'] = sgr.get('remote_group_id')
+         super().__init__(rule)
+ 
+     def __str__(self):
+diff --git a/openstack_dashboard/dashboards/project/security_groups/forms.py b/openstack_dashboard/dashboards/project/security_groups/forms.py
+index 94e951a56..9c0912888 100644
+--- a/openstack_dashboard/dashboards/project/security_groups/forms.py
++++ b/openstack_dashboard/dashboards/project/security_groups/forms.py
+@@ -464,8 +464,9 @@ class AddRule(forms.SelfHandlingForm):
+         return cleaned_data
+ 
+     def handle(self, request, data):
++        sg_id = filters.get_int_or_uuid(data['id'])
+         redirect = reverse("horizon:project:security_groups:detail",
+-                           args=[data['id']])
++                           args=[sg_id])
+         params = {}
+         if 'description' in data:
+             params['description'] = data['description']
+@@ -489,3 +490,109 @@ class AddRule(forms.SelfHandlingForm):
+             exceptions.handle(request,
+                               _('Unable to add rule to security group.'),
+                               redirect=redirect)
++
++
++class UpdateRule(AddRule):
++    rule_id = forms.CharField(widget=forms.HiddenInput())
++
++    def __init__(self, *args, **kwargs):
++        self.current_rule = kwargs.pop('current_rule', None)
++        super().__init__(*args, **kwargs)
++        self.description_supported = 'description' in self.fields
++
++    def _normalize_ip_protocol(self, value):
++        if value is None:
++            return None
++        if isinstance(value, str):
++            return value.lower()
++        return str(value)
++
++    def _normalize_cidr(self, value):
++        return value or None
++
++    def _rules_match(self, data):
++        if not self.current_rule:
++            return False
++        current_cidr = self._normalize_cidr(
++            self.current_rule.ip_range.get('cidr'))
++        current_group = getattr(self.current_rule, 'remote_group_id', None)
++        current_desc = (self.current_rule.description
++                        if self.description_supported else None)
++        return (
++            (data.get('direction') or 'ingress') ==
++            (self.current_rule.direction or 'ingress') and
++            (data.get('ethertype') or 'IPv4') ==
++            (self.current_rule.ethertype or 'IPv4') and
++            self._normalize_ip_protocol(data.get('ip_protocol')) ==
++            self._normalize_ip_protocol(self.current_rule.ip_protocol) and
++            data.get('from_port') == self.current_rule.from_port and
++            data.get('to_port') == self.current_rule.to_port and
++            self._normalize_cidr(data.get('cidr')) == current_cidr and
++            (data.get('security_group') or None) == current_group and
++            (data.get('description') if self.description_supported else None) ==
++            current_desc
++        )
++
++    def _restore_original_rule(self, request):
++        if not self.current_rule:
++            return
++        params = {}
++        if self.description_supported:
++            params['description'] = self.current_rule.description
++        try:
++            api.neutron.security_group_rule_create(
++                request,
++                filters.get_int_or_uuid(self.current_rule.parent_group_id),
++                self.current_rule.direction,
++                self.current_rule.ethertype,
++                self.current_rule.ip_protocol,
++                self.current_rule.from_port,
++                self.current_rule.to_port,
++                self.current_rule.ip_range.get('cidr'),
++                getattr(self.current_rule, 'remote_group_id', None),
++                **params)
++        except Exception:
++            pass
++
++    def handle(self, request, data):
++        sg_id = filters.get_int_or_uuid(data['id'])
++        redirect = reverse("horizon:project:security_groups:detail",
++                           args=[sg_id])
++        if self._rules_match(data):
++            messages.success(request,
++                             _('Successfully updated rule: %s') %
++                             self.current_rule)
++            return self.current_rule
++        params = {}
++        if self.description_supported:
++            params['description'] = data.get('description', '')
++
++        rule_id = filters.get_int_or_uuid(data['rule_id'])
++        try:
++            api.neutron.security_group_rule_delete(request, rule_id)
++        except Exception:
++            exceptions.handle(request,
++                              _('Unable to update rule.'),
++                              redirect=redirect)
++            return False
++
++        try:
++            rule = api.neutron.security_group_rule_create(
++                request,
++                sg_id,
++                data['direction'],
++                data['ethertype'],
++                data['ip_protocol'],
++                data['from_port'],
++                data['to_port'],
++                data.get('cidr'),
++                data.get('security_group'),
++                **params)
++            messages.success(request,
++                             _('Successfully updated rule: %s') % rule)
++            return rule
++        except Exception:
++            self._restore_original_rule(request)
++            exceptions.handle(request,
++                              _('Unable to update rule.'),
++                              redirect=redirect)
+diff --git a/openstack_dashboard/dashboards/project/security_groups/tables.py b/openstack_dashboard/dashboards/project/security_groups/tables.py
+index 5e3816cab..b88edfe3c 100644
+--- a/openstack_dashboard/dashboards/project/security_groups/tables.py
++++ b/openstack_dashboard/dashboards/project/security_groups/tables.py
+@@ -165,6 +165,27 @@ class CreateRule(policy.PolicyTargetMixin, tables.LinkAction):
+         return True
+ 
+ 
++class EditRule(policy.PolicyTargetMixin, tables.LinkAction):
++    name = "update_rule"
++    verbose_name = _("Edit Rule")
++    url = "horizon:project:security_groups:update_rule"
++    classes = ("ajax-modal",)
++    icon = "pencil"
++    policy_rules = (("network", "create_security_group_rule"),)
++
++    def allowed(self, request, rule=None):
++        if not rule:
++            return False
++        create_allowed = policy.check(self.policy_rules, request)
++        delete_allowed = policy.check(
++            (("network", "delete_security_group_rule"),), request)
++        return create_allowed and delete_allowed
++
++    def get_link_url(self, datum):
++        sg_id = datum.parent_group_id
++        return reverse(self.url, args=[sg_id, datum.id])
++
++
+ class DeleteRule(policy.PolicyTargetMixin, tables.DeleteAction):
+     policy_rules = (("network", "delete_security_group_rule"),)
+ 
+@@ -290,4 +311,4 @@ class RulesTable(tables.DataTable):
+         name = "rules"
+         verbose_name = _("Security Group Rules")
+         table_actions = (CreateRule, DeleteRule)
+-        row_actions = (DeleteRule,)
++        row_actions = (EditRule, DeleteRule)
+diff --git a/openstack_dashboard/dashboards/project/security_groups/templates/security_groups/_update_rule.html b/openstack_dashboard/dashboards/project/security_groups/templates/security_groups/_update_rule.html
+new file mode 100644
+index 000000000..7ccdd1f57
+--- /dev/null
++++ b/openstack_dashboard/dashboards/project/security_groups/templates/security_groups/_update_rule.html
+@@ -0,0 +1,10 @@
++{% extends "horizon/common/_modal_form.html" %}
++{% load i18n %}
++
++{% block modal-body-right %}
++  <h3>{% trans "Description:" %}</h3>
++  <p>{% blocktrans %}Update the properties of the selected rule. Fields are identical to the add rule form, so you can change the protocol, ports, direction, and remote target without manually deleting and re-adding the rule.{% endblocktrans %}</p>
++  <p><strong>{% trans "Rule:" %}</strong> {% blocktrans %}Choose from the predefined templates or keep the current protocol as a custom rule.{% endblocktrans %}</p>
++  <p><strong>{% trans "Open Port/Port Range:" %}</strong> {% blocktrans %}For TCP and UDP you can choose a single port, a range, or all ports. ICMP rules allow you to adjust the ICMP type and code.{% endblocktrans %}</p>
++  <p><strong>{% trans "Remote:" %}</strong> {% blocktrans %}You may continue allowing traffic from a CIDR block or switch to another security group as the remote source.{% endblocktrans %}</p>
++{% endblock %}
+diff --git a/openstack_dashboard/dashboards/project/security_groups/templates/security_groups/update_rule.html b/openstack_dashboard/dashboards/project/security_groups/templates/security_groups/update_rule.html
+new file mode 100644
+index 000000000..02ca0b070
+--- /dev/null
++++ b/openstack_dashboard/dashboards/project/security_groups/templates/security_groups/update_rule.html
+@@ -0,0 +1,5 @@
++{% extends 'base.html' %}
++
++{% block main %}
++  {% include 'project/security_groups/_update_rule.html' %}
++{% endblock %}
+diff --git a/openstack_dashboard/dashboards/project/security_groups/tests.py b/openstack_dashboard/dashboards/project/security_groups/tests.py
+index 15bd85483..2ecd98f10 100644
+--- a/openstack_dashboard/dashboards/project/security_groups/tests.py
++++ b/openstack_dashboard/dashboards/project/security_groups/tests.py
+@@ -38,11 +38,13 @@ SG_VIEW_PATH = 'horizon:project:security_groups:%s'
+ SG_DETAIL_VIEW = SG_VIEW_PATH % 'detail'
+ SG_UPDATE_VIEW = SG_VIEW_PATH % 'update'
+ SG_ADD_RULE_VIEW = SG_VIEW_PATH % 'add_rule'
++SG_UPDATE_RULE_VIEW = SG_VIEW_PATH % 'update_rule'
+ 
+ SG_TEMPLATE_PATH = 'project/security_groups/%s'
+ SG_DETAIL_TEMPLATE = SG_TEMPLATE_PATH % 'detail.html'
+ SG_CREATE_TEMPLATE = SG_TEMPLATE_PATH % 'create.html'
+ SG_UPDATE_TEMPLATE = SG_TEMPLATE_PATH % '_update.html'
++SG_UPDATE_RULE_TEMPLATE = SG_TEMPLATE_PATH % '_update_rule.html'
+ 
+ 
+ def strip_absolute_base(uri):
+@@ -205,6 +207,19 @@ class SecurityGroupsViewTests(test.TestCase):
+         self.mock_is_extension_supported.assert_called_once_with(
+             test.IsHttpRequest(), 'standard-attr-description')
+ 
++    @test.create_mocks({api.neutron: ('is_extension_supported',)})
++    def test_rules_table_has_edit_action(self):
++        sec_group = self.security_groups.first()
++        self.mock_is_extension_supported.return_value = True
++        req = self.factory.get(self.detail_url)
++        kwargs = {'security_group_id': sec_group.id}
++        table = tables.RulesTable(req, sec_group.rules, **kwargs)
++        actions = table.get_row_actions(sec_group.rules[0])
++        action_names = [action.name for action in actions]
++        self.assertIn('update_rule', action_names)
++        self.mock_is_extension_supported.assert_called_once_with(
++            test.IsHttpRequest(), 'standard-attr-description')
++
+     @test.create_mocks({api.neutron: ('security_group_get',)})
+     def test_update_security_groups_get(self):
+         sec_group = self.security_groups.first()
+@@ -793,6 +808,111 @@ class SecurityGroupsViewTests(test.TestCase):
+         self.mock_is_extension_supported.assert_called_once_with(
+             test.IsHttpRequest(), 'standard-attr-description')
+ 
++    @test.create_mocks({api.neutron: ('security_group_get',
++                                      'security_group_list',
++                                      'is_extension_supported')})
++    def test_update_rule_get(self):
++        sec_group = self.security_groups.first()
++        rule = sec_group.rules[0]
++        url = reverse(SG_UPDATE_RULE_VIEW, args=[sec_group.id, rule.id])
++        self.mock_security_group_get.return_value = sec_group
++        self.mock_security_group_list.return_value = self.security_groups.list()
++        self.mock_is_extension_supported.return_value = True
++
++        res = self.client.get(url)
++        self.assertTemplateUsed(res, SG_UPDATE_RULE_TEMPLATE)
++        self.assertEqual(res.context['rule'].id, rule.id)
++
++        self.mock_security_group_get.assert_called_once_with(
++            test.IsHttpRequest(), sec_group.id)
++        self.mock_security_group_list.assert_called_once_with(
++            test.IsHttpRequest())
++        self.mock_is_extension_supported.assert_called_once_with(
++            test.IsHttpRequest(), 'standard-attr-description')
++
++    @test.create_mocks({api.neutron: ('security_group_get',
++                                      'security_group_list',
++                                      'security_group_rule_delete',
++                                      'security_group_rule_create',
++                                      'is_extension_supported')})
++    def test_update_rule_post(self):
++        sec_group = self.security_groups.first()
++        rule = sec_group.rules[0]
++        new_rule = self.security_group_rules.list()[1]
++        url = reverse(SG_UPDATE_RULE_VIEW, args=[sec_group.id, rule.id])
++
++        self.mock_security_group_get.return_value = sec_group
++        self.mock_security_group_list.return_value = self.security_groups.list()
++        self.mock_security_group_rule_delete.return_value = None
++        self.mock_security_group_rule_create.return_value = new_rule
++        self.mock_is_extension_supported.return_value = True
++
++        formData = {'method': 'UpdateRule',
++                    'id': sec_group.id,
++                    'rule_id': rule.id,
++                    'rule_menu': 'tcp',
++                    'direction': 'ingress',
++                    'ethertype': 'IPv4',
++                    'port_or_range': 'port',
++                    'port': 22,
++                    'cidr': '203.0.113.0/24',
++                    'remote': 'cidr',
++                    'description': 'Updated SSH rule'}
++
++        res = self.client.post(url, formData)
++        self.assertRedirectsNoFollow(res, self.detail_url)
++
++        self.mock_security_group_rule_delete.assert_called_once_with(
++            test.IsHttpRequest(), rule.id)
++        self.mock_security_group_rule_create.assert_called_once_with(
++            test.IsHttpRequest(),
++            sec_group.id, 'ingress', 'IPv4',
++            'tcp', 22, 22, '203.0.113.0/24',
++            None, description='Updated SSH rule')
++        self.mock_security_group_get.assert_called_once_with(
++            test.IsHttpRequest(), sec_group.id)
++        self.mock_security_group_list.assert_called_once_with(
++            test.IsHttpRequest())
++        self.mock_is_extension_supported.assert_called_once_with(
++            test.IsHttpRequest(), 'standard-attr-description')
++
++    @test.create_mocks({api.neutron: ('security_group_get',
++                                      'security_group_list',
++                                      'security_group_rule_delete',
++                                      'security_group_rule_create',
++                                      'is_extension_supported')})
++    def test_update_rule_post_no_changes(self):
++        sec_group = self.security_groups.first()
++        rule = sec_group.rules[0]
++        url = reverse(SG_UPDATE_RULE_VIEW, args=[sec_group.id, rule.id])
++
++        self.mock_security_group_get.return_value = sec_group
++        self.mock_security_group_list.return_value = self.security_groups.list()
++        self.mock_is_extension_supported.return_value = True
++
++        formData = {'method': 'UpdateRule',
++                    'id': sec_group.id,
++                    'rule_id': rule.id,
++                    'rule_menu': 'tcp',
++                    'direction': rule.direction,
++                    'ethertype': rule.ethertype,
++                    'port_or_range': 'port',
++                    'port': int(rule.from_port),
++                    'cidr': rule.ip_range['cidr'],
++                    'remote': 'cidr',
++                    'description': rule.description}
++
++        res = self.client.post(url, formData)
++        self.assertRedirectsNoFollow(res, self.detail_url)
++        self.assertFalse(self.mock_security_group_rule_delete.called)
++        self.assertFalse(self.mock_security_group_rule_create.called)
++        self.mock_security_group_get.assert_called_once_with(
++            test.IsHttpRequest(), sec_group.id)
++        self.mock_security_group_list.assert_called_once_with(
++            test.IsHttpRequest())
++        self.mock_is_extension_supported.assert_called_once_with(
++            test.IsHttpRequest(), 'standard-attr-description')
++
+     @test.create_mocks({api.neutron: ('security_group_rule_delete',
+                                       'is_extension_supported')})
+     def test_detail_delete_rule_exception(self):
+diff --git a/openstack_dashboard/dashboards/project/security_groups/urls.py b/openstack_dashboard/dashboards/project/security_groups/urls.py
+index 4aa1f6161..d0ff3494e 100644
+--- a/openstack_dashboard/dashboards/project/security_groups/urls.py
++++ b/openstack_dashboard/dashboards/project/security_groups/urls.py
+@@ -29,6 +29,10 @@ urlpatterns = [
+     re_path(r'^(?P<security_group_id>[^/]+)/add_rule/$',
+             views.AddRuleView.as_view(),
+             name='add_rule'),
++    re_path(r'^(?P<security_group_id>[^/]+)/update_rule/'
++            r'(?P<rule_id>[^/]+)/$',
++            views.UpdateRuleView.as_view(),
++            name='update_rule'),
+     re_path(r'^(?P<security_group_id>[^/]+)/update/$',
+             views.UpdateView.as_view(),
+             name='update')
+diff --git a/openstack_dashboard/dashboards/project/security_groups/views.py b/openstack_dashboard/dashboards/project/security_groups/views.py
+index f7dd4aa09..3ada033d8 100644
+--- a/openstack_dashboard/dashboards/project/security_groups/views.py
++++ b/openstack_dashboard/dashboards/project/security_groups/views.py
+@@ -160,6 +160,146 @@ class AddRuleView(forms.ModalFormView):
+         return kwargs
+ 
+ 
++class UpdateRuleView(forms.ModalFormView):
++    form_class = project_forms.UpdateRule
++    form_id = "update_security_group_rule_form"
++    modal_id = "update_security_group_rule_modal"
++    template_name = 'project/security_groups/update_rule.html'
++    submit_label = _("Save")
++    submit_url = "horizon:project:security_groups:update_rule"
++    url = "horizon:project:security_groups:detail"
++    page_title = _("Edit Rule")
++
++    def get_success_url(self):
++        sg_id = self.kwargs['security_group_id']
++        return reverse(self.url, args=[sg_id])
++
++    @memoized.memoized_method
++    def get_security_group(self):
++        sg_id = filters.get_int_or_uuid(self.kwargs['security_group_id'])
++        try:
++            return api.neutron.security_group_get(self.request, sg_id)
++        except Exception:
++            redirect = reverse('horizon:project:security_groups:index')
++            exceptions.handle(self.request,
++                              _('Unable to retrieve security group.'),
++                              redirect=redirect)
++
++    @memoized.memoized_method
++    def get_rule(self):
++        security_group = self.get_security_group()
++        if security_group is None:
++            return None
++        rule_id = filters.get_int_or_uuid(self.kwargs['rule_id'])
++        for rule in security_group.rules:
++            if filters.get_int_or_uuid(rule.id) == rule_id:
++                return rule
++        redirect = reverse(self.url, args=[self.kwargs['security_group_id']])
++        exceptions.handle(self.request,
++                          _('Unable to retrieve security group rule.'),
++                          redirect=redirect)
++
++    def get_context_data(self, **kwargs):
++        context = super().get_context_data(**kwargs)
++        context["security_group"] = self.get_security_group()
++        context["rule"] = self.get_rule()
++        sg_args = (self.kwargs['security_group_id'],)
++        context['cancel_url'] = reverse(self.url, args=sg_args)
++        context['security_group_id'] = self.kwargs['security_group_id']
++        submit_args = (self.kwargs['security_group_id'],
++                       self.kwargs['rule_id'])
++        context['submit_url'] = reverse(self.submit_url, args=submit_args)
++        return context
++
++    def _get_rule_menu_initial(self, rule):
++        proto = rule.ip_protocol
++        if proto is None:
++            return 'custom'
++        if isinstance(proto, str):
++            proto_value = proto.lower()
++        else:
++            proto_value = str(proto)
++        if proto_value in ('tcp', '6'):
++            return 'tcp'
++        if proto_value in ('udp', '17'):
++            return 'udp'
++        if proto_value in ('icmp', 'ipv6-icmp', '1', '58'):
++            return 'icmp'
++        return 'custom'
++
++    def _get_remote_initial(self, rule):
++        remote = 'cidr'
++        cidr = rule.ip_range.get('cidr')
++        security_group = None
++        if getattr(rule, 'remote_group_id', None):
++            remote = 'sg'
++            security_group = rule.remote_group_id
++        return remote, cidr, security_group
++
++    def _get_port_initials(self, rule):
++        from_port = rule.from_port
++        to_port = rule.to_port
++        port = None
++        port_or_range = 'all'
++        if from_port is None and to_port is None:
++            port_or_range = 'all'
++        elif from_port == to_port:
++            port_or_range = 'port'
++            port = from_port
++        else:
++            port_or_range = 'range'
++        return port_or_range, port, from_port, to_port
++
++    def get_initial(self):
++        rule = self.get_rule()
++        initial = {'id': self.kwargs['security_group_id'],
++                   'rule_id': self.kwargs['rule_id']}
++        if not rule:
++            return initial
++        remote, cidr, security_group = self._get_remote_initial(rule)
++        port_or_range, port, from_port, to_port = self._get_port_initials(rule)
++        initial.update({
++            'direction': rule.direction or 'ingress',
++            'ethertype': rule.ethertype or 'IPv4',
++            'ip_protocol': rule.ip_protocol,
++            'rule_menu': self._get_rule_menu_initial(rule),
++            'port_or_range': port_or_range,
++            'port': port,
++            'from_port': from_port,
++            'to_port': to_port,
++            'icmp_type': rule.from_port,
++            'icmp_code': rule.to_port,
++            'remote': remote,
++            'cidr': cidr,
++            'security_group': security_group,
++            'description': rule.description,
++        })
++        return initial
++
++    def get_form_kwargs(self):
++        kwargs = super().get_form_kwargs()
++
++        try:
++            groups = api.neutron.security_group_list(self.request)
++        except Exception:
++            groups = []
++            exceptions.handle(self.request,
++                              _("Unable to retrieve security groups."))
++
++        security_groups = []
++        current_id = filters.get_int_or_uuid(
++            self.kwargs['security_group_id'])
++        for group in groups:
++            if group.id == current_id:
++                security_groups.append((group.id,
++                                        _("%s (current)") % group.name))
++            else:
++                security_groups.append((group.id, group.name))
++        kwargs['sg_list'] = security_groups
++        kwargs['current_rule'] = self.get_rule()
++        return kwargs
++
++
+ class CreateView(forms.ModalFormView):
+     form_class = project_forms.CreateGroup
+     form_id = "create_security_group_form"
+diff --git a/releasenotes/notes/edit-security-group-rule-8c2b3d3c1fb9d8ed.yaml b/releasenotes/notes/edit-security-group-rule-8c2b3d3c1fb9d8ed.yaml
+new file mode 100644
+index 000000000..bffe16504
+--- /dev/null
++++ b/releasenotes/notes/edit-security-group-rule-8c2b3d3c1fb9d8ed.yaml
+@@ -0,0 +1,6 @@
++---
++features:
++  - |
++    ``Security Groups`` panel now exposes an ``Edit Rule`` action.
++    Security group rules can be modified directly without manually deleting
++    and recreating them.
+-- 
+2.43.0
+
