@@ -17,47 +17,47 @@ jobs:
       packages: write
       pull-requests: write
     steps:
-      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@68c03a9f4ec968460def6749f1458381f33b4996 # main
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           repository: openstack/horizon
           ref: 2023.2-eol
 
-      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@68c03a9f4ec968460def6749f1458381f33b4996 # main
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           repository: openstack/designate-dashboard
           ref: 2023.2-eol
 
-      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@68c03a9f4ec968460def6749f1458381f33b4996 # main
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           repository: openstack/heat-dashboard
           ref: 2023.2-eol
 
-      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@68c03a9f4ec968460def6749f1458381f33b4996 # main
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           repository: openstack/ironic-ui
           ref: 2023.2-eol
 
-      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@68c03a9f4ec968460def6749f1458381f33b4996 # main
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           repository: openstack/magnum-ui
           ref: 2023.2-eol
 
-      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@68c03a9f4ec968460def6749f1458381f33b4996 # main
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           repository: openstack/manila-ui
           ref: 2023.2-eol
 
-      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@68c03a9f4ec968460def6749f1458381f33b4996 # main
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           repository: openstack/neutron-vpnaas-dashboard
           ref: 2023.2-eol
 
-      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@68c03a9f4ec968460def6749f1458381f33b4996 # main
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           repository: openstack/octavia-dashboard
           ref: 2023.2-eol
 
-      - uses: vexxhost/docker-atmosphere/.github/actions/build-image@68c03a9f4ec968460def6749f1458381f33b4996 # main
+      - uses: vexxhost/docker-atmosphere/.github/actions/build-image@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           image-name: horizon
           build-contexts: |
