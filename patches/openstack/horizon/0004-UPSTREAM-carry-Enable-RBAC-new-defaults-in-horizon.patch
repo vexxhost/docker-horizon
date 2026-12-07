@@ -1,0 +1,509 @@
+From 3dd31bca11fdac806fff693aa5d0767c16169906 Mon Sep 17 00:00:00 2001
+From: Ghanshyam Maan <gmaan@ghanshyammann.com>
+Date: Tue, 25 Aug 2026 20:35:58 -0700
+Subject: [PATCH 4/4] UPSTREAM: <carry>: Enable RBAC new defaults in horizon
+
+oslo.policy 4.4.0 enable the new defaults and scope
+checks by default which means those will be enabled
+for all the OpenStack services.
+
+This bumps the oslo.policy version in requirement file
+and remove the olso.policy config option default override
+so that we can enable the RBAC new defaults in Horizon.
+
+Keystone's new RBAC default rules reference the target's
+attributes with a 'target.' prefix (e.g. 'target.user.id'), while
+the old, deprecated rules reference them without it (e.g. 'user.id').
+Only the identity enforcer's rules use these attributes.
+- https://github.com/openstack/keystone/blob/16afc813b7e6de727d8a91e065d7824b06e32925/keystone/common/policies/project.py#L50
+
+Closes-Bug: #2161292
+
+Assisted-by: Claude Sonnet 4.6
+Change-Id: I72a404d091563d2eba23f21019be797a8667b3db
+Signed-off-by: Ghanshyam Maan <gmaan.os14@gmail.com>
+(cherry picked from commit 7c58f3b750bc302d0903e98bdec2661155a7b9c2)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ horizon/static/framework/framework.module.js  |  2 +-
+ .../static/framework/framework.module.spec.js | 24 ++++++++
+ openstack_auth/policy.py                      | 60 +++++++++++++------
+ .../dashboards/identity/projects/tests.py     |  4 +-
+ .../project/security_groups/tables.py         | 55 +++++++++++++++--
+ .../project/security_groups/tests.py          |  6 +-
+ .../project/security_groups/views.py          |  7 +++
+ .../openstack-service-api/keystone.service.js | 28 ++++-----
+ .../keystone.service.spec.js                  | 19 ++++--
+ openstack_dashboard/test/helpers.py           |  4 +-
+ ...le-rbac-new-defaults-2a940b4e6db1e2e6.yaml | 10 ++++
+ requirements.txt                              |  2 +-
+ 12 files changed, 173 insertions(+), 48 deletions(-)
+ create mode 100644 releasenotes/notes/enable-rbac-new-defaults-2a940b4e6db1e2e6.yaml
+
+diff --git a/horizon/static/framework/framework.module.js b/horizon/static/framework/framework.module.js
+index 9da0c312f..32b8e9747 100644
+--- a/horizon/static/framework/framework.module.js
++++ b/horizon/static/framework/framework.module.js
+@@ -132,7 +132,7 @@
+           var msg = gettext('Unauthorized. Redirecting to login');
+           handleRedirectMessage(msg, $rootScope, $window, frameworkEvents, toastService, true);
+         }
+-        if (error.status === 403) {
++        if (error.status === 403 && !(error.config && error.config.suppress403Toast)) {
+           var msg2 = gettext('Forbidden. Insufficient permissions of the requested operation');
+           handleRedirectMessage(msg2, $rootScope, $window, frameworkEvents, toastService, false);
+         }
+diff --git a/horizon/static/framework/framework.module.spec.js b/horizon/static/framework/framework.module.spec.js
+index 7db7fc9bc..83f743cad 100644
+--- a/horizon/static/framework/framework.module.spec.js
++++ b/horizon/static/framework/framework.module.spec.js
+@@ -73,6 +73,30 @@
+           $httpBackend.flush();
+         })
+       );
++
++      it('should not add a forbidden toast message when suppress403Toast is set', inject(
++        function($http, $httpBackend, $window, $injector, $rootScope) {
++          $window.WEBROOT = '/dashboard/';
++          $httpBackend.when('GET', '/api').respond(403, '');
++
++          var toastService = $injector.get('horizon.framework.widgets.toast.service');
++          var frameworkEvents = $injector.get('horizon.framework.events');
++          spyOn(toastService, 'add');
++
++          // NOTE: ngRoute broadcasts its own $routeChangeStart/Success
++          // events on the first digest of a fresh $rootScope, unrelated to
++          // this interceptor, so only the AUTH_ERROR broadcast is checked
++          // here rather than any $broadcast call.
++          spyOn($rootScope, '$broadcast').and.callThrough();
++
++          $http.get('/api', {suppress403Toast: true}).catch(function onError() {
++            expect(toastService.add).not.toHaveBeenCalled();
++            expect($rootScope.$broadcast).not.toHaveBeenCalledWith(
++              frameworkEvents.AUTH_ERROR, jasmine.any(String));
++          });
++          $httpBackend.flush();
++        })
++      );
+     });
+   });
+ })();
+diff --git a/openstack_auth/policy.py b/openstack_auth/policy.py
+index 96dcd95b8..e483851f9 100644
+--- a/openstack_auth/policy.py
++++ b/openstack_auth/policy.py
+@@ -39,11 +39,7 @@ def _get_policy_conf(policy_file, policy_dirs=None):
+     conf = cfg.ConfigOpts()
+     # Passing [] is required. Otherwise oslo.config looks up sys.argv.
+     conf([])
+-    # TODO(gmann): Remove setting the default value of 'enforce_new_defaults'
+-    # once Horizon is ready with the new RBAC (oslo_policy enabled them by
+-    # default).
+-    policy_opts.set_defaults(conf,
+-                             enforce_new_defaults=False)
++    policy_opts.set_defaults(conf)
+     conf.set_default('policy_file', policy_file, 'oslo_policy')
+     # Policy Enforcer has been updated to take in a policy directory
+     # as a config option. However, the default value in is set to
+@@ -198,6 +194,17 @@ def check(actions, request, target=None):
+         target = {}
+     user = auth_utils.get_user(request)
+ 
++    enforcer = _get_enforcer()
++    # (gmann): Keystone's new RBAC default rules reference the target's
++    # attributes with a 'target.' prefix (e.g. 'target.user.id'), while
++    # the old, deprecated rules reference them without it (e.g. 'user.id').
++    # Only the identity enforcer's rules use these attributes, so key off
++    # its 'enforce_new_defaults' setting.
++    identity_enforcer = enforcer.get('identity')
++    enforce_new_defaults = bool(
++        identity_enforcer and
++        identity_enforcer.conf.oslo_policy.enforce_new_defaults)
++
+     # Several service policy engines default to a project id check for
+     # ownership. Since the user is already scoped to a project, if a
+     # different project id has not been specified use the currently scoped
+@@ -213,25 +220,44 @@ def check(actions, request, target=None):
+     # (gmann): Keystone use some of the policy rule as
+     # 'target.project.id' so we need to set the project.id
+     # attribute also.
+-    if target.get('project.id') is None:
+-        target['project.id'] = user.project_id
++    project_id_key = ('target.project.id' if enforce_new_defaults
++                      else 'project.id')
++    if target.get(project_id_key) is None:
++        target[project_id_key] = user.project_id
+     if target.get('tenant_id') is None:
+         target['tenant_id'] = target['project_id']
++    # (gmann): Some service policies (e.g. Glance's add_image) check
++    # ownership via '%(owner)s'. Services like Glance default a new
++    # resource's owner to the requester's project id when not specified
++    # (see glance.api.v2.images: image['owner'] = req.context.project_id),
++    # so mirror that default here.
++    if target.get('owner') is None:
++        target['owner'] = user.project_id
+     # same for user_id
+     if target.get('user_id') is None:
+         target['user_id'] = user.id
+     # (gmann): Keystone use some of the policy rule as
+     # 'target.user.id' so we need to set the user.id
+     # attribute also.
+-    if target.get('user.id') is None:
+-        target['user.id'] = user.id
+-
+-    domain_id_keys = [
+-        'domain_id',
+-        'project.domain_id',
+-        'user.domain_id',
+-        'group.domain_id'
+-    ]
++    user_id_key = 'target.user.id' if enforce_new_defaults else 'user.id'
++    if target.get(user_id_key) is None:
++        target[user_id_key] = user.id
++
++    if enforce_new_defaults:
++        domain_id_keys = [
++            'domain_id',
++            'target.domain_id',
++            'target.project.domain_id',
++            'target.user.domain_id',
++            'target.group.domain_id',
++        ]
++    else:
++        domain_id_keys = [
++            'domain_id',
++            'project.domain_id',
++            'user.domain_id',
++            'group.domain_id',
++        ]
+     # populates domain id keys with user's current domain id
+     for key in domain_id_keys:
+         if target.get(key) is None:
+@@ -240,8 +266,6 @@ def check(actions, request, target=None):
+     credentials = _user_to_credentials(user)
+     domain_credentials = _domain_to_credentials(request, user)
+ 
+-    enforcer = _get_enforcer()
+-
+     for action in actions:
+         scope, action = action[0], action[1]
+         if scope in enforcer:
+diff --git a/openstack_dashboard/dashboards/identity/projects/tests.py b/openstack_dashboard/dashboards/identity/projects/tests.py
+index 4e65921eb..ce18f0c1e 100644
+--- a/openstack_dashboard/dashboards/identity/projects/tests.py
++++ b/openstack_dashboard/dashboards/identity/projects/tests.py
+@@ -1511,7 +1511,7 @@ class DetailProjectViewTests(test.BaseAdminViewTests):
+         self.mock_tenant_get.assert_called_once_with(test.IsHttpRequest(),
+                                                      self.tenant.id)
+         calls = [mock.call(test.IsHttpRequest(), "1"),
+-                 mock.call(test.IsHttpRequest(), None), ]
++                 mock.call(test.IsHttpRequest(), "1"), ]
+         self.mock_domain_get.assert_has_calls(calls)
+         self.mock_enabled_quotas.assert_called_once_with(test.IsHttpRequest())
+         self.mock_role_list.assert_called_once_with(test.IsHttpRequest())
+@@ -1553,7 +1553,7 @@ class DetailProjectViewTests(test.BaseAdminViewTests):
+         self.mock_tenant_get.assert_called_once_with(test.IsHttpRequest(),
+                                                      self.tenant.id)
+         calls = [mock.call(test.IsHttpRequest(), "1"),
+-                 mock.call(test.IsHttpRequest(), None), ]
++                 mock.call(test.IsHttpRequest(), "1"), ]
+         self.mock_domain_get.assert_has_calls(calls)
+         self.mock_enabled_quotas.assert_called_once_with(test.IsHttpRequest())
+         self.mock_get_project_groups_roles.assert_called_once_with(
+diff --git a/openstack_dashboard/dashboards/project/security_groups/tables.py b/openstack_dashboard/dashboards/project/security_groups/tables.py
+index b88edfe3c..417a623de 100644
+--- a/openstack_dashboard/dashboards/project/security_groups/tables.py
++++ b/openstack_dashboard/dashboards/project/security_groups/tables.py
+@@ -22,6 +22,7 @@ from django.utils.translation import ngettext_lazy
+ 
+ from horizon import exceptions
+ from horizon import tables
++from horizon.utils import memoized
+ 
+ from openstack_dashboard import api
+ from openstack_dashboard import policy
+@@ -99,6 +100,14 @@ class ManageRules(policy.PolicyTargetMixin, tables.LinkAction):
+     url = "horizon:project:security_groups:detail"
+     icon = "pencil"
+     policy_rules = (("network", "get_security_group_rule"),)
++    # get_security_group_rule is owner-checked against the security group
++    # (rule:sg_owner) rather than a plain project_id check under RBAC new
++    # defaults, so add the nested target key. datum here is the security
++    # group itself, so its own tenant_id can be reused directly.
++    policy_target_attrs = (
++        policy.PolicyTargetMixin.policy_target_attrs +
++        (("security_group:tenant_id", "tenant_id"),
++         ("security_group:project_id", "tenant_id")))
+ 
+ 
+ class SecurityGroupsFilterAction(tables.FilterAction):
+@@ -140,7 +149,26 @@ class SecurityGroupsTable(tables.DataTable):
+         row_actions = (ManageRules, EditGroup, DeleteGroup)
+ 
+ 
+-class CreateRule(policy.PolicyTargetMixin, tables.LinkAction):
++class SecurityGroupRulePolicyTargetMixin(policy.PolicyTargetMixin):
++    """Adds the "security_group:project_id" target used by RBAC new defaults.
++
++    Rule create/update/delete policies are owner-checked against the
++    parent security group's project (rule:sg_owner), not the rule itself,
++    so the security group's tenant_id must be looked up and added to the
++    policy target under both the deprecated and new default key names.
++    """
++
++    def get_policy_target(self, request, datum=None):
++        policy_target = super().get_policy_target(request, datum)
++        security_group = self.table._get_security_group()
++        if security_group:
++            tenant_id = security_group.tenant_id
++            policy_target["security_group:tenant_id"] = tenant_id
++            policy_target["security_group:project_id"] = tenant_id
++        return policy_target
++
++
++class CreateRule(SecurityGroupRulePolicyTargetMixin, tables.LinkAction):
+     name = "add_rule"
+     verbose_name = _("Add Rule")
+     url = "horizon:project:security_groups:add_rule"
+@@ -165,7 +193,7 @@ class CreateRule(policy.PolicyTargetMixin, tables.LinkAction):
+         return True
+ 
+ 
+-class EditRule(policy.PolicyTargetMixin, tables.LinkAction):
++class EditRule(SecurityGroupRulePolicyTargetMixin, tables.LinkAction):
+     name = "update_rule"
+     verbose_name = _("Edit Rule")
+     url = "horizon:project:security_groups:update_rule"
+@@ -176,9 +204,10 @@ class EditRule(policy.PolicyTargetMixin, tables.LinkAction):
+     def allowed(self, request, rule=None):
+         if not rule:
+             return False
+-        create_allowed = policy.check(self.policy_rules, request)
++        target = self.get_policy_target(request, rule)
++        create_allowed = policy.check(self.policy_rules, request, target)
+         delete_allowed = policy.check(
+-            (("network", "delete_security_group_rule"),), request)
++            (("network", "delete_security_group_rule"),), request, target)
+         return create_allowed and delete_allowed
+ 
+     def get_link_url(self, datum):
+@@ -186,7 +215,7 @@ class EditRule(policy.PolicyTargetMixin, tables.LinkAction):
+         return reverse(self.url, args=[sg_id, datum.id])
+ 
+ 
+-class DeleteRule(policy.PolicyTargetMixin, tables.DeleteAction):
++class DeleteRule(SecurityGroupRulePolicyTargetMixin, tables.DeleteAction):
+     policy_rules = (("network", "delete_security_group_rule"),)
+ 
+     @staticmethod
+@@ -304,6 +333,22 @@ class RulesTable(tables.DataTable):
+     def sanitize_id(self, obj_id):
+         return filters.get_int_or_uuid(obj_id)
+ 
++    @memoized.memoized_method
++    def _get_security_group(self):
++        # The view already fetches the security group to build the table
++        # data; reuse it here rather than making another API call.
++        cached = getattr(self, '_security_group', None)
++        if cached is not None:
++            return cached
++        sg_id = self.sanitize_id(self.kwargs['security_group_id'])
++        try:
++            return api.neutron.security_group_get(self.request, sg_id)
++        except Exception:
++            exceptions.handle(
++                self.request,
++                _('Unable to retrieve security group.'))
++            return None
++
+     def get_object_display(self, rule):
+         return str(rule)
+ 
+diff --git a/openstack_dashboard/dashboards/project/security_groups/tests.py b/openstack_dashboard/dashboards/project/security_groups/tests.py
+index 7db129f7c..397361468 100644
+--- a/openstack_dashboard/dashboards/project/security_groups/tests.py
++++ b/openstack_dashboard/dashboards/project/security_groups/tests.py
+@@ -207,10 +207,12 @@ class SecurityGroupsViewTests(test.TestCase):
+         self.mock_is_extension_supported.assert_called_once_with(
+             test.IsHttpRequest(), 'standard-attr-description')
+ 
+-    @test.create_mocks({api.neutron: ('is_extension_supported',)})
++    @test.create_mocks({api.neutron: ('is_extension_supported',
++                                      'security_group_get')})
+     def test_rules_table_has_edit_action(self):
+         sec_group = self.security_groups.first()
+         self.mock_is_extension_supported.return_value = True
++        self.mock_security_group_get.return_value = sec_group
+         req = self.factory.get(self.detail_url)
+         kwargs = {'security_group_id': sec_group.id}
+         table = tables.RulesTable(req, sec_group.rules, **kwargs)
+@@ -219,6 +221,8 @@ class SecurityGroupsViewTests(test.TestCase):
+         self.assertIn('update_rule', action_names)
+         self.mock_is_extension_supported.assert_called_once_with(
+             test.IsHttpRequest(), 'standard-attr-description')
++        self.mock_security_group_get.assert_called_once_with(
++            test.IsHttpRequest(), sec_group.id)
+ 
+     @test.create_mocks({api.neutron: ('security_group_get',)})
+     def test_update_security_groups_get(self):
+diff --git a/openstack_dashboard/dashboards/project/security_groups/views.py b/openstack_dashboard/dashboards/project/security_groups/views.py
+index 0086f7d69..999446876 100644
+--- a/openstack_dashboard/dashboards/project/security_groups/views.py
++++ b/openstack_dashboard/dashboards/project/security_groups/views.py
+@@ -78,6 +78,13 @@ class DetailView(tables.DataTableView):
+         context["security_group"] = self._get_data()
+         return context
+ 
++    def get_table(self):
++        table = super().get_table()
++        # Reuse the already-fetched security group for the table's row/
++        # table action policy checks instead of making a second API call.
++        table._security_group = self._get_data()
++        return table
++
+ 
+ class UpdateView(forms.ModalFormView):
+     form_class = project_forms.UpdateGroup
+diff --git a/openstack_dashboard/static/app/core/openstack-service-api/keystone.service.js b/openstack_dashboard/static/app/core/openstack-service-api/keystone.service.js
+index e4ac5aa62..5e48d12ff 100644
+--- a/openstack_dashboard/static/app/core/openstack-service-api/keystone.service.js
++++ b/openstack_dashboard/static/app/core/openstack-service-api/keystone.service.js
+@@ -343,26 +343,24 @@
+      * @name getProjectName
+      * @description
+      * Returns the requested project name or id if the project doesn't have a name.
++     * Unlike getProject, this does not raise an error toast on failure: it is used
++     * for best-effort display purposes (e.g. resolving an owner's project name in a
++     * table), and callers may legitimately lack visibility into other projects
++     * under strict RBAC. Falls back to the raw project id in that case, and
++     * suppresses the global 403 toast since that is expected/handled here.
+      * @param {string} projectId
+      * The project to get
+      * @returns {string} The result of the API call
+      */
+     function getProjectName(projectId) {
+-      var deferred = $q.defer();
+-
+-      service.getProject(projectId)
+-        .then(onSuccess, onFailure);
+-
+-      function onSuccess(response) {
+-        deferred.resolve(response.data.name || response.data.id);
+-      }
+-
+-      function onFailure(message) {
+-        deferred.promise.catch(angular.noop);
+-        deferred.reject(message);
+-      }
+-
+-      return deferred.promise;
++      return apiService.get(
++        '/api/keystone/projects/' + projectId, {suppress403Toast: true})
++        .then(function onSuccess(response) {
++          return response.data.name || response.data.id;
++        })
++        .catch(function onFailure() {
++          return projectId;
++        });
+     }
+ 
+     function editProject(updatedProject) {
+diff --git a/openstack_dashboard/static/app/core/openstack-service-api/keystone.service.spec.js b/openstack_dashboard/static/app/core/openstack-service-api/keystone.service.spec.js
+index f482d0a57..581b42d62 100644
+--- a/openstack_dashboard/static/app/core/openstack-service-api/keystone.service.spec.js
++++ b/openstack_dashboard/static/app/core/openstack-service-api/keystone.service.spec.js
+@@ -485,18 +485,29 @@
+ 
+         it("it returns the project name when it exists", function () {
+           deferred.resolve({data: project});
+-          spyOn(service, 'getProject').and.returnValue(deferred.promise);
++          spyOn(apiService, 'get').and.returnValue(deferred.promise);
+           service.getProjectName(project.id).then(expectName);
+           $timeout.flush();
+-          expect(service.getProject).toHaveBeenCalledWith(project.id);
++          expect(apiService.get).toHaveBeenCalledWith(
++            '/api/keystone/projects/' + project.id, {suppress403Toast: true});
+         });
+ 
+         it("it returns the project id when name doesn't exist", function () {
+           deferred.resolve({data: {id: project.id}});
+-          spyOn(service, 'getProject').and.returnValue(deferred.promise);
++          spyOn(apiService, 'get').and.returnValue(deferred.promise);
+           service.getProjectName(project.id).then(expectID);
+           $timeout.flush();
+-          expect(service.getProject).toHaveBeenCalledWith(project.id);
++          expect(apiService.get).toHaveBeenCalledWith(
++            '/api/keystone/projects/' + project.id, {suppress403Toast: true});
++        });
++
++        it("it returns the project id without an error toast when the lookup fails", function () {
++          deferred.reject('boom');
++          spyOn(apiService, 'get').and.returnValue(deferred.promise);
++          spyOn(toastService, 'add');
++          service.getProjectName(project.id).then(expectID);
++          $timeout.flush();
++          expect(toastService.add).not.toHaveBeenCalled();
+         });
+ 
+         function expectName(name) {
+diff --git a/openstack_dashboard/test/helpers.py b/openstack_dashboard/test/helpers.py
+index f6b67539b..6a5c6ad14 100644
+--- a/openstack_dashboard/test/helpers.py
++++ b/openstack_dashboard/test/helpers.py
+@@ -234,6 +234,7 @@ class TestCase(horizon_helpers.TestCase):
+             'username': self.user.name,
+             'domain_id': self.domain.id,
+             'user_domain_name': self.domain.name,
++            'user_domain_id': self.domain.id,
+             'tenant_id': self.tenant.id,
+             'service_catalog': self.service_catalog,
+             'authorized_tenants': tenants,
+@@ -261,7 +262,7 @@ class TestCase(horizon_helpers.TestCase):
+     def setActiveUser(self, id=None, token=None, username=None, tenant_id=None,
+                       service_catalog=None, tenant_name=None, roles=None,
+                       authorized_tenants=None, enabled=True, domain_id=None,
+-                      user_domain_name=None):
++                      user_domain_name=None, user_domain_id=None):
+         def get_user(request):
+             ret = user.User(
+                 id=id,
+@@ -269,6 +270,7 @@ class TestCase(horizon_helpers.TestCase):
+                 user=username,
+                 domain_id=domain_id,
+                 user_domain_name=user_domain_name,
++                user_domain_id=user_domain_id,
+                 tenant_id=tenant_id,
+                 tenant_name=tenant_name,
+                 service_catalog=service_catalog,
+diff --git a/releasenotes/notes/enable-rbac-new-defaults-2a940b4e6db1e2e6.yaml b/releasenotes/notes/enable-rbac-new-defaults-2a940b4e6db1e2e6.yaml
+new file mode 100644
+index 000000000..c7319c8c9
+--- /dev/null
++++ b/releasenotes/notes/enable-rbac-new-defaults-2a940b4e6db1e2e6.yaml
+@@ -0,0 +1,10 @@
++---
++upgrade:
++  - |
++    Horizon now enables oslo.policy's ``enforce_scope`` and
++    ``enforce_new_defaults`` by default. The explicit overrides
++    that kept them disabled in Horizon have been removed.
++
++    Deployments that have not yet adopted the new RBAC defaults should review
++    their policy configuration before upgrading, as policy enforcement
++    behaviour will change with this release.
+diff --git a/requirements.txt b/requirements.txt
+index c287a4b6c..0f00a527f 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -15,7 +15,7 @@ netaddr>=0.7.18 # BSD
+ oslo.concurrency>=4.5.0 # Apache-2.0
+ oslo.config>=8.8.0 # Apache-2.0
+ oslo.i18n>=5.1.0 # Apache-2.0
+-oslo.policy>=3.11.0 # Apache-2.0
++oslo.policy>=4.5.1 # Apache-2.0
+ oslo.serialization>=4.3.0 # Apache-2.0
+ oslo.upgradecheck>=1.5.0 # Apache-2.0
+ oslo.utils>=7.0.0 # Apache-2.0
+-- 
+2.43.0
+

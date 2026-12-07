@@ -1,0 +1,163 @@
+From b3939f3cd30bf6200b5cc2e0317d82c6f4f3f63f Mon Sep 17 00:00:00 2001
+From: Takashi Kajinami <kajinamit@oss.nttdata.com>
+Date: Thu, 6 Aug 2026 01:43:08 +0900
+Subject: [PATCH 3/4] UPSTREAM: <carry>: Disable usage of domain scope by
+ default
+
+Currently horizon by default uses domain-scoped token for Keystone API
+access if a user is detected as a domain admin. However this breaks
+some of the operations because Keystone does not allow all of
+the administrator operations for domain admin. One example is identity
+provider. The behavior now breaks operations to admin resources within
+keystone even when the user has a project admin role, too.
+
+Disable usage of the domain scope and use project scope consistently
+by default, to be aligned with the current policy rules in keystone.
+The option is deprecated now because keystone (more accurately,
+oslo.policy) doesn't provide a way to customize scope in policy rules.
+
+Closes-Bug: #2161292
+Change-Id: I9b9a41988e50dcedb08c63e439edbe6bfa8d1cb7
+Signed-off-by: Takashi Kajinami <kajinamit@oss.nttdata.com>
+(cherry picked from commit f59f66152e7a4930466e97ae1cf2a205827e4f13)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ doc/source/configuration/settings.rst         | 11 ++++++++-
+ openstack_auth/defaults.py                    |  1 +
+ openstack_auth/policy.py                      | 24 +++++++++----------
+ openstack_dashboard/defaults.py               |  2 +-
+ ...-prefer-domain-token-5ae9442900e682d4.yaml | 12 ++++++++++
+ 5 files changed, 35 insertions(+), 15 deletions(-)
+ create mode 100644 releasenotes/notes/do-not-prefer-domain-token-5ae9442900e682d4.yaml
+
+diff --git a/doc/source/configuration/settings.rst b/doc/source/configuration/settings.rst
+index e82bd401a..581100df9 100644
+--- a/doc/source/configuration/settings.rst
++++ b/doc/source/configuration/settings.rst
+@@ -1575,7 +1575,16 @@ OPENSTACK_KEYSTONE_PREFER_DOMAIN_TOKEN
+ 
+ .. versionadded:: 2026.1(Gazpacho)
+ 
+-Default: ``True``
++.. versionchanged:: 2026.2(Hibiscus)
++
++   The default value was changed to `False`
++
++.. deprecated:: 2026.2(Hibiscus)
++
++   Setting this option to True is known to break keystone API access due to
++   keystone not allowing all administrator operations for domain admin.
++
++Default: ``False``
+ 
+ When ``OPENSTACK_KEYSTONE_MULTIDOMAIN_SUPPORT`` is enabled,
+ for certain users (that are for example both project and domain admins),
+diff --git a/openstack_auth/defaults.py b/openstack_auth/defaults.py
+index 41cfe539e..cb80623bd 100644
+--- a/openstack_auth/defaults.py
++++ b/openstack_auth/defaults.py
+@@ -95,6 +95,7 @@ OPENSTACK_KEYSTONE_DOMAIN_DROPDOWN = False
+ # )
+ OPENSTACK_KEYSTONE_DOMAIN_CHOICES = ()
+ OPENSTACK_KEYSTONE_DEFAULT_DOMAIN = 'Default'
++OPENSTACK_KEYSTONE_PREFER_DOMAIN_TOKEN = False
+ 
+ # Enables keystone web single-sign-on if set to True.
+ WEBSSO_ENABLED = False
+diff --git a/openstack_auth/policy.py b/openstack_auth/policy.py
+index 5c70f59f5..96dcd95b8 100644
+--- a/openstack_auth/policy.py
++++ b/openstack_auth/policy.py
+@@ -29,17 +29,20 @@ LOG = logging.getLogger(__name__)
+ 
+ _ENFORCER = None
+ _BASE_PATH = settings.POLICY_FILES_PATH
++_KEYSTONE_USE_DOMAIN_SCOPE = (
++    settings.OPENSTACK_KEYSTONE_PREFER_DOMAIN_TOKEN and
++    settings.OPENSTACK_KEYSTONE_MULTIDOMAIN_SUPPORT
++)
+ 
+ 
+ def _get_policy_conf(policy_file, policy_dirs=None):
+     conf = cfg.ConfigOpts()
+     # Passing [] is required. Otherwise oslo.config looks up sys.argv.
+     conf([])
+-    # TODO(gmann): Remove setting the default value of 'enforce_scope'
+-    # and 'enforce_new_defaults' once Horizon is ready with the
+-    # new RBAC (oslo_policy enabled them by default).
++    # TODO(gmann): Remove setting the default value of 'enforce_new_defaults'
++    # once Horizon is ready with the new RBAC (oslo_policy enabled them by
++    # default).
+     policy_opts.set_defaults(conf,
+-                             enforce_scope=False,
+                              enforce_new_defaults=False)
+     conf.set_default('policy_file', policy_file, 'oslo_policy')
+     # Policy Enforcer has been updated to take in a policy directory
+@@ -244,7 +247,8 @@ def check(actions, request, target=None):
+         if scope in enforcer:
+             # this is for handling the v3 policy file and will only be
+             # needed when a domain scoped token is present
+-            if scope == 'identity' and domain_credentials:
++            if (scope == 'identity' and domain_credentials and
++                    _KEYSTONE_USE_DOMAIN_SCOPE):
+                 # use domain credentials
+                 if not _check_credentials(enforcer[scope],
+                                           action,
+@@ -272,10 +276,7 @@ def _check_credentials(enforcer_scope, action, target, credentials):
+             credentials,
+             do_raise=True,
+         )
+-    except policy.InvalidScope:
+-        # Ignore oslo.policy token scope checks.
+-        allowed = True
+-    except policy.PolicyNotAuthorized:
++    except (policy.PolicyNotAuthorized, policy.InvalidScope):
+         allowed = False
+     if not allowed:
+         # to match service implementations, if a rule is not found,
+@@ -291,10 +292,7 @@ def _check_credentials(enforcer_scope, action, target, credentials):
+                     credentials,
+                     do_raise=True,
+                 )
+-            except policy.InvalidScope:
+-                # Ignore oslo.policy token scope checks.
+-                allowed = True
+-            except policy.PolicyNotAuthorized:
++            except (policy.PolicyNotAuthorized, policy.InvalidScope):
+                 allowed = False
+             if not allowed:
+                 if 'default' in enforcer_scope.rules:
+diff --git a/openstack_dashboard/defaults.py b/openstack_dashboard/defaults.py
+index 84ae78454..7ef697ec2 100644
+--- a/openstack_dashboard/defaults.py
++++ b/openstack_dashboard/defaults.py
+@@ -399,7 +399,7 @@ OPENSTACK_KEYSTONE_MULTIDOMAIN_SUPPORT = False
+ # Horizon will mostly attempt to use domain scope for calls to Keystone.
+ # This behavior does not work properly with some policy combinations,
+ # and can be disabled here.
+-OPENSTACK_KEYSTONE_PREFER_DOMAIN_TOKEN = True
++OPENSTACK_KEYSTONE_PREFER_DOMAIN_TOKEN = False
+ # Set this to True to enable panels that provide the ability for users to
+ # manage Identity Providers (IdPs) and establish a set of rules to map
+ # federation protocol attributes to Identity API attributes.
+diff --git a/releasenotes/notes/do-not-prefer-domain-token-5ae9442900e682d4.yaml b/releasenotes/notes/do-not-prefer-domain-token-5ae9442900e682d4.yaml
+new file mode 100644
+index 000000000..faf731981
+--- /dev/null
++++ b/releasenotes/notes/do-not-prefer-domain-token-5ae9442900e682d4.yaml
+@@ -0,0 +1,12 @@
++---
++deprecations:
++  - |
++    The ``OPENSTACK_KEYSTONE_PREFER_DOMAIN_TOKEN`` option is now deprecated.
++    Changing this option is known to break operations of some of the resources
++    in keystone such as identity provider.
++
++fixes:
++  - |
++    Default value of the ``OPENSTACK_KEYSTONE_PREFER_DOMAIN_TOKEN`` option has
++    been changed to ``False``, to fix some operations rejected by keystone due
++    to its policy rules not permitting domain-scope access.
+-- 
+2.43.0
+
