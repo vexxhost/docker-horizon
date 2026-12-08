@@ -1,0 +1,407 @@
+From 73144d734253575c8bf7e695b08bbd269d32c871 Mon Sep 17 00:00:00 2001
+From: Mohammed Naser <mnaser@vexxhost.com>
+Date: Tue, 8 Dec 2026 20:10:41 +0000
+Subject: [PATCH] UPSTREAM: <carry>: Add allowed_template_url_schemes setting
+ to OPENSTACK_HEAT_STACK
+
+Add an allowed_template_url_schemes list key under the existing
+OPENSTACK_HEAT_STACK setting (defaulting to ['http', 'https'] for
+backwards compatibility) to control which URL schemes Horizon allows
+when fetching template_url, get_file targets, and nested template
+resources.
+
+Setting allowed_template_url_schemes to [] disables all server-side URL
+fetching in heat_dashboard/api/heat.py, hides the URL option from
+TemplateForm, ignores template_url query parameters in
+SelectTemplateView, and rejects submitted template_url values cleanly.
+Allowed schemes are always bounded to ('http', 'https') so local schemes
+such as file:// can never be enabled.
+
+Conflicts:
+	heat_dashboard/content/stacks/forms.py
+
+Upstream-Review: https://review.opendev.org/c/openstack/heat-dashboard/+/1019614
+SecurityImpact
+Assisted-by: Orik (Gemini 4 Neon)
+Change-Id: Id0a404cef8e28fffaf56691c0b6ad75129b5aff1
+(cherry picked from commit c808b2030e874a51f9a94769f7670c685bc445f3)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 8bf904f132f43bc8bcf89e0326171ae7bc73603a)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit f1ef7cd83d1728d3c381b0be0327fc6c8336df03)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 13773692bb9272d8be2ce169e2b08b35b9ddd332)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit a0309df0a2fea8d990ab44fcca124185f997a238)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit d3e42d264fed875aa61156b4ccf31d61a6d69fa9)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 742279af904c248f244a40786dfbc2ddcbb42317)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ doc/source/configuration/configuration.rst    |  23 ++--
+ heat_dashboard/api/heat.py                    |  33 +++++-
+ heat_dashboard/content/stacks/forms.py        |  17 +++
+ heat_dashboard/content/stacks/views.py        |  10 +-
+ .../_1699_orchestration_settings.py           |   1 +
+ heat_dashboard/test/tests/api/test_heat.py    | 101 +++++++++++++++++-
+ .../test/tests/content/test_stacks.py         |  42 ++++++++
+ ...template-url-schemes-c3a9f41e8b2d7064.yaml |   8 ++
+ 8 files changed, 217 insertions(+), 18 deletions(-)
+ create mode 100644 releasenotes/notes/allowed-template-url-schemes-c3a9f41e8b2d7064.yaml
+
+diff --git a/doc/source/configuration/configuration.rst b/doc/source/configuration/configuration.rst
+index f32fcc9..bd64563 100644
+--- a/doc/source/configuration/configuration.rst
++++ b/doc/source/configuration/configuration.rst
+@@ -18,12 +18,21 @@ Default:
+ .. code-block:: python
+ 
+     {
+-        'enable_user_pass': True
++        'enable_user_pass': True,
++        'allowed_template_url_schemes': ['http', 'https'],
+     }
+ 
+-A dictionary of settings to use with heat stacks. Currently, the only setting
+-available is "enable_user_pass", which can be used to disable the password
+-field while launching the stack. Currently HEAT API needs user password to
+-perform all the heat operations because in HEAT API trusts is not enabled by
+-default. So, this setting can be set as "False" in-case HEAT uses trusts by
+-default otherwise it needs to be set as "True".
++A dictionary of settings to use with heat stacks:
++
++* ``enable_user_pass``: Can be used to disable the password field while
++  launching the stack. Currently HEAT API needs user password to perform all
++  the heat operations because in HEAT API trusts is not enabled by default.
++  So, this setting can be set as ``False`` in case HEAT uses trusts by default,
++  otherwise it needs to be set as ``True``.
++
++* ``allowed_template_url_schemes``: List of URL schemes permitted when Horizon
++  fetches remote templates (``template_url``), ``get_file`` targets, or nested
++  template resources. Only ``http`` and ``https`` are supported; any other
++  scheme is ignored. Set this to an empty list (``[]``) to disable all
++  server-side URL fetching in the Orchestration dashboard and hide the URL
++  source option from the template selection form.
+diff --git a/heat_dashboard/api/heat.py b/heat_dashboard/api/heat.py
+index 4fce648..fb85855 100644
+--- a/heat_dashboard/api/heat.py
++++ b/heat_dashboard/api/heat.py
+@@ -11,7 +11,7 @@
+ # under the License.
+ 
+ import contextlib
+-
++from urllib import parse
+ from urllib import request
+ 
+ from django.conf import settings
+@@ -27,6 +27,33 @@ from horizon.utils.memoized import memoized
+ from openstack_dashboard.api import base
+ from openstack_dashboard.contrib.developer.profiler import api as profiler
+ 
++DEFAULT_ALLOWED_TEMPLATE_URL_SCHEMES = ('http', 'https')
++
++
++def allowed_template_url_schemes():
++    """Return the configured tuple of allowed template/file URL schemes.
++
++    Always bounded to the supported remote schemes ('http', 'https') so
++    local schemes such as 'file' cannot be enabled through Horizon.
++    """
++    stack_settings = getattr(settings, 'OPENSTACK_HEAT_STACK', {})
++    configured = stack_settings.get(
++        'allowed_template_url_schemes',
++        DEFAULT_ALLOWED_TEMPLATE_URL_SCHEMES,
++    )
++    return tuple(
++        scheme.lower() for scheme in configured
++        if isinstance(scheme, str) and
++        scheme.lower() in DEFAULT_ALLOWED_TEMPLATE_URL_SCHEMES
++    )
++
++
++def _validate_url_scheme(url, context='template_url'):
++    scheme = parse.urlparse(url).scheme.lower()
++    if not scheme or scheme not in allowed_template_url_schemes():
++        raise exceptions.GetFileError(url, context)
++    return scheme
++
+ 
+ def format_parameters(params):
+     parameters = {}
+@@ -113,6 +140,7 @@ def get_template_files(template_data=None, template_url=None, files=None):
+     if template_data:
+         tpl = template_data
+     elif template_url:
++        _validate_url_scheme(template_url)
+         with contextlib.closing(request.urlopen(template_url)) as u:
+             tpl = u.read()
+     else:
+@@ -138,8 +166,7 @@ def _get_file_contents(from_data, files):
+                 continue
+             if value in files:
+                 continue
+-            if not value.startswith(('http://', 'https://')):
+-                raise exceptions.GetFileError(value, 'get_file')
++            _validate_url_scheme(value, 'get_file')
+             if value not in files:
+                 file_content = heat_utils.read_url_content(value)
+                 if template_utils.is_template(file_content):
+diff --git a/heat_dashboard/content/stacks/forms.py b/heat_dashboard/content/stacks/forms.py
+index e6e2a70..5cef508 100644
+--- a/heat_dashboard/content/stacks/forms.py
++++ b/heat_dashboard/content/stacks/forms.py
+@@ -12,6 +12,7 @@
+ 
+ import json
+ import logging
++from urllib import parse
+ 
+ import django
+ from django.conf import settings
+@@ -174,6 +175,10 @@ class TemplateForm(forms.SelfHandlingForm):
+     def __init__(self, *args, **kwargs):
+         self.next_view = kwargs.pop('next_view')
+         super(TemplateForm, self).__init__(*args, **kwargs)
++        if not api.heat.allowed_template_url_schemes():
++            self.fields['template_source'].choices = list(self.base_choices)
++            self.fields['template_url'].widget = forms.HiddenInput()
++            self.fields['template_url'].required = False
+ 
+     def clean(self):
+         cleaned = super(TemplateForm, self).clean()
+@@ -230,6 +235,18 @@ class TemplateForm(forms.SelfHandlingForm):
+         url = cleaned.get(prefix + '_url')
+         data = cleaned.get(prefix + '_data')
+ 
++        if url:
++            allowed_schemes = api.heat.allowed_template_url_schemes()
++            scheme = parse.urlparse(url).scheme.lower()
++            if not allowed_schemes:
++                msg = _('Template URL fetching is disabled.')
++                raise forms.ValidationError(msg)
++            if scheme not in allowed_schemes:
++                msg = _('URL scheme "%(scheme)s" is not allowed.') % {
++                    'scheme': scheme,
++                }
++                raise forms.ValidationError(msg)
++
+         has_upload = upload_str in files
+         # Uploaded file handler
+         if has_upload and not url:
+diff --git a/heat_dashboard/content/stacks/views.py b/heat_dashboard/content/stacks/views.py
+index e602379..e841ab0 100644
+--- a/heat_dashboard/content/stacks/views.py
++++ b/heat_dashboard/content/stacks/views.py
+@@ -92,13 +92,15 @@ class SelectTemplateView(forms.ModalFormView):
+ 
+     def get_initial(self):
+         initial = {}
+-        for name in [
+-            'template_url',
++        fields = [
+             'template_source',
+             'template_data',
+             'environment_source',
+-            'environment_data'
+-        ]:
++            'environment_data',
++        ]
++        if api.heat.allowed_template_url_schemes():
++            fields.insert(0, 'template_url')
++        for name in fields:
+             tmp = self.request.GET.get(name)
+             if tmp:
+                 initial[name] = tmp
+diff --git a/heat_dashboard/local_settings.d/_1699_orchestration_settings.py b/heat_dashboard/local_settings.d/_1699_orchestration_settings.py
+index 3fd5b12..72b32f6 100644
+--- a/heat_dashboard/local_settings.d/_1699_orchestration_settings.py
++++ b/heat_dashboard/local_settings.d/_1699_orchestration_settings.py
+@@ -18,6 +18,7 @@ from django.conf import settings
+ 
+ OPENSTACK_HEAT_STACK = {
+     'enable_user_pass': True,
++    'allowed_template_url_schemes': ['http', 'https'],
+ }
+ 
+ settings.POLICY_FILES.update({
+diff --git a/heat_dashboard/test/tests/api/test_heat.py b/heat_dashboard/test/tests/api/test_heat.py
+index 9e77a1e..9157640 100644
+--- a/heat_dashboard/test/tests/api/test_heat.py
++++ b/heat_dashboard/test/tests/api/test_heat.py
+@@ -325,10 +325,103 @@ class HeatApiTests(test.APITestCase):
+             user_data:
+               get_file: file:///example
+     '''
+-        try:
+-            api.heat.get_template_files(template_data=tmpl)[0]
+-        except exceptions.GetFileError:
+-            self.assertRaises(exceptions.GetFileError)
++        self.assertRaises(
++            exceptions.GetFileError,
++            api.heat.get_template_files,
++            template_data=tmpl,
++        )
++
++    @override_settings(
++        OPENSTACK_HEAT_STACK={'allowed_template_url_schemes': []},
++    )
++    @mock.patch('urllib.request.urlopen')
++    @mock.patch('heatclient.common.utils.read_url_content')
++    def test_get_template_files_disabled_by_empty_schemes(
++            self, mock_read_url_content, mock_urlopen):
++        tmpl_get_file = (
++            'heat_template_version: 2018-08-31\n'
++            'resources:\n'
++            '  r:\n'
++            '    type: OS::Heat::None\n'
++            '    deletion_policy:\n'
++            '      get_file: http://internal.example/metrics\n'
++        )
++        tmpl_nested = (
++            'heat_template_version: 2018-08-31\n'
++            'resources:\n'
++            '  r:\n'
++            '    type: https://internal.example/nested.yaml\n'
++        )
++        self.assertRaises(
++            exceptions.GetFileError,
++            api.heat.get_template_files,
++            template_url='https://example.com/template.yaml',
++        )
++        self.assertRaises(
++            exceptions.GetFileError,
++            api.heat.get_template_files,
++            template_data=tmpl_get_file,
++        )
++        self.assertRaises(
++            exceptions.GetFileError,
++            api.heat.get_template_files,
++            template_data=tmpl_nested,
++        )
++        mock_urlopen.assert_not_called()
++        mock_read_url_content.assert_not_called()
++
++    @override_settings(
++        OPENSTACK_HEAT_STACK={'allowed_template_url_schemes': ['https']},
++    )
++    @mock.patch('urllib.request.urlopen')
++    @mock.patch('heatclient.common.utils.read_url_content')
++    def test_get_template_files_https_only(
++            self, mock_read_url_content, mock_urlopen):
++        tmpl_http = (
++            'heat_template_version: 2018-08-31\n'
++            'resources:\n'
++            '  r:\n'
++            '    type: OS::Heat::None\n'
++            '    deletion_policy:\n'
++            '      get_file: http://test.example/example\n'
++        )
++        tmpl_https = (
++            'heat_template_version: 2018-08-31\n'
++            'resources:\n'
++            '  r:\n'
++            '    type: OS::Heat::None\n'
++            '    deletion_policy:\n'
++            '      get_file: https://test.example/example\n'
++        )
++        self.assertRaises(
++            exceptions.GetFileError,
++            api.heat.get_template_files,
++            template_url='http://test.example/template.yaml',
++        )
++        self.assertRaises(
++            exceptions.GetFileError,
++            api.heat.get_template_files,
++            template_data=tmpl_http,
++        )
++        mock_urlopen.assert_not_called()
++        mock_read_url_content.assert_not_called()
++
++        mock_read_url_content.return_value = b'Retain'
++        files = api.heat.get_template_files(template_data=tmpl_https)[0]
++        self.assertEqual(files, {'https://test.example/example': b'Retain'})
++        mock_read_url_content.assert_called_once_with(
++            'https://test.example/example')
++
++    @override_settings(
++        OPENSTACK_HEAT_STACK={'allowed_template_url_schemes': ['file']},
++    )
++    def test_allowed_template_url_schemes_never_allows_file(self):
++        self.assertEqual(api.heat.allowed_template_url_schemes(), ())
++        self.assertRaises(
++            exceptions.GetFileError,
++            api.heat.get_template_files,
++            template_url='file:///etc/passwd',
++        )
+ 
+     def test_template_version_list(self):
+         api_template_versions = self.template_versions.list()
+diff --git a/heat_dashboard/test/tests/content/test_stacks.py b/heat_dashboard/test/tests/content/test_stacks.py
+index 8a12ce7..d87f186 100644
+--- a/heat_dashboard/test/tests/content/test_stacks.py
++++ b/heat_dashboard/test/tests/content/test_stacks.py
+@@ -911,3 +911,45 @@ class TemplateFormTests(test.TestCase):
+         self.assertEqual(
+             json_str,
+             precleaned['template_data'])
++
++    @override_settings(
++        OPENSTACK_HEAT_STACK={'allowed_template_url_schemes': []},
++    )
++    def test_template_form_hides_and_rejects_url_when_disabled(self):
++        t = forms.TemplateForm({}, next_view='Launch Stack')
++        choice_keys = [
++            key for key, _label in t.fields['template_source'].choices
++        ]
++        self.assertNotIn('url', choice_keys)
++        self.assertIsInstance(
++            t.fields['template_url'].widget,
++            forms.forms.HiddenInput,
++        )
++        self.assertRaises(
++            exceptions.ValidationError,
++            t.clean_uploaded_files,
++            'template',
++            'template',
++            {'template_url': 'https://templateurl.com/test.yaml'},
++            {},
++        )
++
++    @override_settings(
++        OPENSTACK_HEAT_STACK={'allowed_template_url_schemes': ['https']},
++    )
++    def test_template_form_enforces_allowed_url_schemes(self):
++        t = forms.TemplateForm({}, next_view='Launch Stack')
++        self.assertRaises(
++            exceptions.ValidationError,
++            t.clean_uploaded_files,
++            'template',
++            'template',
++            {'template_url': 'http://templateurl.com/test.yaml'},
++            {},
++        )
++        precleaned = {'template_url': 'https://templateurl.com/test.yaml'}
++        t.clean_uploaded_files('template', 'template', precleaned, {})
++        self.assertEqual(
++            precleaned['template_url'],
++            'https://templateurl.com/test.yaml',
++        )
+diff --git a/releasenotes/notes/allowed-template-url-schemes-c3a9f41e8b2d7064.yaml b/releasenotes/notes/allowed-template-url-schemes-c3a9f41e8b2d7064.yaml
+new file mode 100644
+index 0000000..30c30fe
+--- /dev/null
++++ b/releasenotes/notes/allowed-template-url-schemes-c3a9f41e8b2d7064.yaml
+@@ -0,0 +1,8 @@
++---
++features:
++  - |
++    Added ``allowed_template_url_schemes`` to ``OPENSTACK_HEAT_STACK``
++    (defaulting to ``['http', 'https']``) to restrict which URL schemes
++    Horizon allows when fetching Heat templates, ``get_file`` targets, and
++    nested template resources. Setting it to ``[]`` disables all server-side
++    URL fetching and hides the URL option in the template selection form.
+-- 
+2.43.0
+
