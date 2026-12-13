@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 VEXXHOST, Inc.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:zed@sha256:6b9c4b7468670584ebf30fecb6cf43e081d4a3a1bfbcf7df130a82beedfe3dde AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:zed@sha256:1e92d595e9a334447ed4145c1225f237c12a406d8fae0d8733efb9c86d54e8c1 AS build
 COPY <<EOF uv.toml
 build-constraint-dependencies = ["setuptools<80"]
 EOF
@@ -28,7 +28,7 @@ uv pip install \
         /src/senlin-dashboard
 EOF
 
-FROM ghcr.io/vexxhost/python-base:zed@sha256:3ab1ecf8a5f88245e1941f529685105dd3b812c0cd58d164620bf0ea0aac0601
+FROM ghcr.io/vexxhost/python-base:zed@sha256:0f919af53eb346cde29cce8687cfd10d2651635433f2d2c53e0fc9093278e87a
 RUN \
     groupadd -g 42424 horizon && \
     useradd -u 42424 -g 42424 -M -d /var/lib/horizon -s /usr/sbin/nologin -c "Horizon User" horizon && \
